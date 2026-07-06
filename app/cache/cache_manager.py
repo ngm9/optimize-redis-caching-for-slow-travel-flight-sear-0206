@@ -1,5 +1,6 @@
 import json
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.redis_client import get_redis_client
@@ -12,71 +13,67 @@ POPULAR_SEARCHES: List[Tuple[str, str, str]] = [
 ]
 
 
-def _build_search_prefix(origin: str, destination: str, date: str) -> str:
-    prefix = f"flights_search:{origin}:{destination}:{date}:"
-    return prefix
+SEARCH_CACHE_TTL_SECONDS = 300
+
+
+def _build_search_key(origin: str, destination: str, date: str) -> str:
+    return f"flights_search:{origin}:{destination}:{date}"
 
 
 def get_cached_search_results(origin: str, destination: str, date: str) -> Optional[List[Dict[str, Any]]]:
     client = get_redis_client()
-    prefix = _build_search_prefix(origin, destination, date)
-    cursor = 0
-    found_key = None
-    while True:
-        cursor, keys = client.scan(cursor=cursor, match=prefix + "*", count=50)
-        if keys:
-            found_key = keys[0]
-            break
-        if cursor == 0:
-            break
-    if not found_key:
-        return None
-    raw = client.get(found_key)
+    key = _build_search_key(origin, destination, date)
+    raw = client.get(key)
     if raw is None:
         return None
-    data = json.loads(raw.decode("utf-8"))
+    data = json.loads(raw)
     return data
 
 
 def set_cached_search_results(origin: str, destination: str, date: str, results: List[Dict[str, Any]]) -> None:
     client = get_redis_client()
-    prefix = _build_search_prefix(origin, destination, date)
-    suffix = str(int(time.time()))
-    key = prefix + suffix
+    key = _build_search_key(origin, destination, date)
     value = json.dumps(results)
-    client.set(key, value)
+    client.set(key, value, ex=SEARCH_CACHE_TTL_SECONDS)
 
 
 def prewarm_popular_searches() -> None:
     from app.models.models import search_flights
 
+    client = get_redis_client()
+    pipe = client.pipeline(transaction=False)
+    queued = 0
     for origin, destination, date in POPULAR_SEARCHES:
-        existing = get_cached_search_results(origin, destination, date)
-        if existing is None:
-            results = search_flights(origin, destination, date)
-            as_dict = [flight.dict() for flight in results]
-            set_cached_search_results(origin, destination, date, as_dict)
+        key = _build_search_key(origin, destination, date)
+        if client.exists(key):
+            continue
+        results = search_flights(origin, destination, date)
+        value = json.dumps([flight.dict() for flight in results])
+        pipe.set(key, value, ex=SEARCH_CACHE_TTL_SECONDS)
+        queued += 1
+    if queued:
+        pipe.execute()
 
 
 PRICE_ALERTS_KEY = "price_alerts"
 
 
+def _alert_id(alert: Dict[str, Any]) -> str:
+    existing = alert.get("id")
+    if existing:
+        return str(existing)
+    return f"{alert['user_id']}:{alert['origin']}:{alert['destination']}:{alert['date']}"
+
+
 def get_all_price_alerts() -> List[Dict[str, Any]]:
     client = get_redis_client()
-    raw = client.get(PRICE_ALERTS_KEY)
-    if raw is None:
-        return []
-    alerts = json.loads(raw.decode("utf-8"))
-    return alerts
+    raws = client.hvals(PRICE_ALERTS_KEY)
+    return [json.loads(raw) for raw in raws]
 
 
 def add_price_alert(alert: Dict[str, Any]) -> None:
     client = get_redis_client()
-    raw = client.get(PRICE_ALERTS_KEY)
-    if raw is None:
-        alerts: List[Dict[str, Any]] = []
-    else:
-        alerts = json.loads(raw.decode("utf-8"))
-    alerts.append(alert)
-    serialized = json.dumps(alerts)
-    client.set(PRICE_ALERTS_KEY, serialized)
+    alert_id = _alert_id(alert)
+    payload = dict(alert)
+    payload["id"] = alert_id
+    client.hset(PRICE_ALERTS_KEY, alert_id, json.dumps(payload))
